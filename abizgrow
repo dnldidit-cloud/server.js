@@ -1,0 +1,97 @@
+// server.js (CommonJS)
+const express = require("express");
+const fetch = require("node-fetch");
+const cors = require("cors");
+
+const app = express();
+app.use(cors({
+  origin: ["https://abizgrownetwork.com", "https://www.abizgrownetwork.com"]
+}));
+
+const SAM_API_KEY = process.env.SAM_API_KEY;
+if (!SAM_API_KEY) {
+  console.warn("WARN: SAM_API_KEY not set. /api/sam-opps will fail until you add it.");
+}
+
+const cache = {
+  data: new Map(),
+  ttlMs: 60 * 60 * 1000, // 1h
+  put(key, payload) { this.data.set(key, { payload, ts: Date.now() }); },
+  get(key) {
+    const v = this.data.get(key);
+    if (!v) return null;
+    if (Date.now() - v.ts > this.ttlMs) { this.data.delete(key); return null; }
+    return v.payload;
+  }
+};
+
+function fmt(d){
+  const mm=String(d.getMonth()+1).padStart(2,"0");
+  const dd=String(d.getDate()).padStart(2,"0");
+  const yyyy=d.getFullYear();
+  return `${mm}/${dd}/${yyyy}`;
+}
+
+function samQuery({ state, keyword, naics, limit = 100, offset = 0 }){
+  const now = new Date();
+  const from = new Date(now.getTime() - 30*24*3600*1000);
+  const p = new URLSearchParams({
+    api_key: SAM_API_KEY,
+    limit: String(Math.min(Number(limit)||100, 1000)),
+    offset: String(Number(offset)||0),
+    postedFrom: fmt(from),
+    postedTo: fmt(now)
+  });
+  if (state) p.set("state", state);
+  if (keyword) p.set("title", keyword);
+  if (naics) p.set("ncode", String(naics).replace(/\D/g,"").slice(0,6));
+  return p.toString();
+}
+
+async function fetchSam(params){
+  if (!SAM_API_KEY) throw new Error("Missing SAM_API_KEY");
+  const url = `https://api.sam.gov/opportunities/v2/search?${samQuery(params)}`;
+  const r = await fetch(url, { headers:{ Accept:"application/json" } });
+  if (!r.ok) throw new Error(`SAM upstream ${r.status}`);
+  return r.json();
+}
+
+app.get("/api/sam-opps", async (req,res)=>{
+  try{
+    const { state = "", keyword = "", naics = "", limit = "100", offset = "0" } = req.query;
+    const key = `sam:${state}:${keyword}:${naics}:${limit}:${offset}`;
+    const hit = cache.get(key);
+    if (hit) return res.json(hit);
+    const data = await fetchSam({ state, keyword, naics, limit, offset });
+    cache.put(key, data);
+    res.json(data);
+  }catch(e){
+    console.error(e);
+    res.status(500).json({ error: "Upstream error", detail: String(e) });
+  }
+});
+
+async function warmCache(){
+  try{
+    console.log("Cron: warming SAM cache for CA/CO and nationwide…");
+    for (const state of ["CA", "CO", ""]) { // "" means no state filter for nationwide
+      const key = `sam:${state}:::100:0`;
+      const data = await fetchSam({ state, keyword:"", naics:"", limit:100, offset:0 });
+      cache.put(key, data);
+    }
+    console.log("Cron: warm complete.");
+  }catch(e){
+    console.error("Cron warm error:", e);
+  }
+}
+
+warmCache();
+setInterval(warmCache, 60*60*1000);
+
+app.post("/api/cache/refresh", async (_req,res)=>{
+  await warmCache();
+  res.json({ ok:true, warmed:["CA","CO","Nationwide"] });
+});
+
+const port = process.env.PORT || 8080;
+app.listen(port, ()=> console.log(`ABIZGROW proxy listening on :${port}`));
